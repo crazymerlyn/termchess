@@ -5,5 +5,5 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-shakmaty = "0.27.0"
+shakmaty = "0.31.0"
 uci = "0.2.3"

@@ -101,7 +101,7 @@ fn piece_to_char(p: Piece) -> String {
 }
 
 fn board_fen(game: &Chess) -> String {
-    Fen::from_position(game.clone(), shakmaty::EnPassantMode::Always).to_string()
+    Fen::from_position(game, shakmaty::EnPassantMode::Always).to_string()
 }
 
 fn apply_move(
@@ -113,11 +113,11 @@ fn apply_move(
     game_states: &mut Vec<Chess>,
     clock_history: &mut Vec<u32>,
 ) -> Result<(), String> {
-    let san_str = San::from_move(game, mov).to_string();
+    let san_str = San::from_move(game, *mov).to_string();
     let role = game.board().role_at(mov.from().unwrap());
     let capture = game.board().role_at(mov.to()).is_some()
         || game.ep_square(shakmaty::EnPassantMode::Always) == Some(mov.to());
-    match game.clone().play(mov) {
+    match game.clone().play(*mov) {
         Err(_) => return Err("Internal error: failed to play move".to_string()),
         Ok(new_game) => *game = new_game,
     }
@@ -520,7 +520,7 @@ fn main() {
                     }
                     last_move = Some((mov.from().unwrap(), mov.to()));
 
-                    if let Some(outcome) = game.outcome() {
+                    if let Some(outcome) = game.outcome().known() {
                         let result = outcome.to_string();
                         render(game.board(), &moves, &format!("Game over! {}", outcome), last_move, flip);
                         println!("\n{}", generate_pgn(&moves, !cfg.play_as_black, &result));
@@ -545,7 +545,7 @@ fn main() {
                         }
                     }
 
-                    if let Some(outcome) = game.outcome() {
+                    if let Some(outcome) = game.outcome().known() {
                         let result = outcome.to_string();
                         render(game.board(), &moves, &format!("Game over! {}", outcome), last_move, flip);
                         println!("\n{}", generate_pgn(&moves, !cfg.play_as_black, &result));
@@ -738,9 +738,9 @@ mod tests {
     fn test_apply_move_non_pawn_increments_clock() {
         let mut game = Chess::default();
         let m1 = San::from_str("e4").unwrap().to_move(&game).unwrap();
-        game = game.play(&m1).unwrap();
+        game = game.play(m1).unwrap();
         let m2 = San::from_str("e5").unwrap().to_move(&game).unwrap();
-        game = game.play(&m2).unwrap();
+        game = game.play(m2).unwrap();
         let mut halfmove_clock = 5u32;
         let mut moves = vec![];
         let mut positions = vec![];
@@ -788,9 +788,9 @@ mod tests {
     fn test_apply_move_capture_resets_clock() {
         let mut game = Chess::default();
         let m1 = San::from_str("e4").unwrap().to_move(&game).unwrap();
-        game = game.play(&m1).unwrap();
+        game = game.play(m1).unwrap();
         let m2 = San::from_str("d5").unwrap().to_move(&game).unwrap();
-        game = game.play(&m2).unwrap();
+        game = game.play(m2).unwrap();
         let mut halfmove_clock = 10u32;
         let mut moves = vec![];
         let mut positions = vec![];
