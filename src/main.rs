@@ -1,7 +1,7 @@
 use shakmaty::fen::Fen;
 use shakmaty::san::San;
+use shakmaty::uci::UciMove;
 use shakmaty::Board;
-use shakmaty::CastlingSide;
 use shakmaty::Chess;
 use shakmaty::File;
 use shakmaty::Piece;
@@ -38,40 +38,11 @@ fn normalize_san(input: &str) -> String {
     chars.into_iter().collect()
 }
 
-fn normal_san(role: Role, from: Square, to: Square, promotion: Option<Role>, capture: bool) -> San {
-    San::Normal {
-        role,
-        file: Some(from.file()),
-        rank: Some(from.rank()),
-        capture,
-        to,
-        promotion,
-    }
-}
-
-fn parse_move(s: &str, game: &Chess) -> Option<San> {
-    if s.len() < 4 {
-        return None;
-    }
-    let from: Square = s[..2].parse().ok()?;
-    let to: Square = s[2..4].parse().ok()?;
-    let promotion = if s.len() > 4 {
-        Role::from_char(s.chars().nth(4)?)
-    } else {
-        None
-    };
-    let role = game.board().role_at(from)?;
-    let capture = game.board().role_at(to).is_some();
-    if role == Role::King {
-        let file_diff: i32 = from.file() - to.file();
-        if file_diff == 2 {
-            return Some(San::Castle(CastlingSide::QueenSide));
-        }
-        if file_diff == -2 {
-            return Some(San::Castle(CastlingSide::KingSide));
-        }
-    }
-    Some(normal_san(role, from, to, promotion, capture))
+fn parse_move(s: &str, game: &Chess) -> Option<shakmaty::Move> {
+    UciMove::from_ascii(s.trim().as_bytes())
+        .ok()?
+        .to_move(game)
+        .ok()
 }
 
 fn piece_to_char(p: Piece) -> String {
@@ -104,6 +75,11 @@ fn board_fen(game: &Chess) -> String {
     Fen::from_position(game, shakmaty::EnPassantMode::Always).to_string()
 }
 
+fn repetition_key(game: &Chess) -> String {
+    let fen = Fen::from_position(game, shakmaty::EnPassantMode::Legal).to_string();
+    fen.split_whitespace().take(4).collect::<Vec<_>>().join(" ")
+}
+
 fn apply_move(
     game: &mut Chess,
     mov: &shakmaty::Move,
@@ -114,20 +90,19 @@ fn apply_move(
     clock_history: &mut Vec<u32>,
 ) -> Result<(), String> {
     let san_str = San::from_move(game, *mov).to_string();
-    let role = game.board().role_at(mov.from().unwrap());
-    let capture = game.board().role_at(mov.to()).is_some()
-        || game.ep_square(shakmaty::EnPassantMode::Always) == Some(mov.to());
+    let is_pawn = mov.role() == Role::Pawn;
+    let is_capture = mov.is_capture();
     match game.clone().play(*mov) {
         Err(_) => return Err("Internal error: failed to play move".to_string()),
         Ok(new_game) => *game = new_game,
     }
-    if role == Some(Role::Pawn) || capture {
+    if is_pawn || is_capture {
         *halfmove_clock = 0;
     } else {
         *halfmove_clock += 1;
     }
     moves.push(san_str);
-    positions.push(board_fen(game));
+    positions.push(repetition_key(game));
     game_states.push(game.clone());
     clock_history.push(*halfmove_clock);
     Ok(())
@@ -145,8 +120,8 @@ fn play_engine_move(
     let fen = board_fen(game);
     engine.set_position(&fen).map_err(|_| "Engine error: failed to set position".to_string())?;
     let engine_move_str = engine.bestmove().map_err(|_| "Engine error: failed to get best move".to_string())?;
-    let engine_san = parse_move(&engine_move_str, game).ok_or_else(|| format!("Engine error: illegal move {}", engine_move_str))?;
-    let engine_move = engine_san.to_move(game).map_err(|_| format!("Engine error: illegal move {}", engine_move_str))?;
+    let engine_move = parse_move(&engine_move_str, game)
+        .ok_or_else(|| format!("Engine error: illegal move {}", engine_move_str))?;
     apply_move(game, &engine_move, halfmove_clock, moves, positions, game_states, clock_history)
         .map_err(|_| format!("Engine error: could not play {}", engine_move_str))?;
     Ok(engine_move)
@@ -194,43 +169,55 @@ fn generate_pgn(moves: &[String], player_white: bool, result: &str) -> String {
     pgn
 }
 
+fn format_unix_date(days: i64) -> String {
+    // Howard Hinnant's civil_from_days algorithm (exact integer arithmetic).
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{:04}.{:02}.{:02}", y, m, d)
+}
+
 fn chrono_tag() -> String {
     use std::time::SystemTime;
     match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(d) => {
-            let secs = d.as_secs();
-            let days = secs / 86400;
-            let y = 1970 + (days as f64 / 365.25) as u64;
-            let remaining = days - ((y - 1970) as f64 * 365.25) as u64;
-            let is_leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-            let month_days = [31, if is_leap {29} else {28}, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-            let mut m = 1;
-            let mut rem = remaining;
-            for days_in_month in &month_days {
-                if rem < *days_in_month { break; }
-                rem -= days_in_month;
-                m += 1;
-            }
-            let d = rem + 1;
-            format!("{:04}.{:02}.{:02}", y, m, d)
-        }
+        Ok(d) => format_unix_date((d.as_secs() / 86400) as i64),
         Err(_) => "????.??.??".to_string(),
     }
+}
+
+fn ordered_files(flip: bool) -> Vec<File> {
+    if flip {
+        File::ALL.iter().rev().copied().collect()
+    } else {
+        File::ALL.iter().copied().collect()
+    }
+}
+
+fn move_history_start(total: usize) -> usize {
+    total.saturating_sub(32) & !1
 }
 
 fn render(board: &Board, moves: &[String], status: &str, last_move: Option<(Square, Square)>, flip: bool) {
     print!("\x1b[2J\x1b[H");
     println!("  {}", status);
     println!();
+    let files = ordered_files(flip);
     print!("   ");
-    for f in File::ALL {
+    for f in &files {
         print!(" {} ", f.char());
     }
     println!();
     let ranks: Vec<&Rank> = if flip { Rank::ALL.iter().collect() } else { Rank::ALL.iter().rev().collect() };
     for rank in ranks {
         print!(" {} ", rank.char());
-        for file in File::ALL {
+        for &file in &files {
             let square = Square::from_coords(file, *rank);
             let hl = last_move.is_some() && (last_move.unwrap().0 == square || last_move.unwrap().1 == square);
             if hl {
@@ -247,7 +234,7 @@ fn render(board: &Board, moves: &[String], status: &str, last_move: Option<(Squa
         println!(" {}", rank.char());
     }
     print!("   ");
-    for f in File::ALL {
+    for f in &files {
         print!(" {} ", f.char());
     }
     println!();
@@ -255,7 +242,7 @@ fn render(board: &Board, moves: &[String], status: &str, last_move: Option<(Squa
     if !moves.is_empty() {
         println!("  Moves:");
         let total = moves.len();
-        let start = total.saturating_sub(32);
+        let start = move_history_start(total);
         if start > 0 {
             println!("  ...");
         }
@@ -387,7 +374,7 @@ fn main() {
     }
     let mut game = Chess::default();
     let mut moves: Vec<String> = vec![];
-    let mut positions: Vec<String> = vec![board_fen(&game)];
+    let mut positions: Vec<String> = vec![repetition_key(&game)];
     let mut halfmove_clock: u32 = 0;
     let mut game_states: Vec<Chess> = vec![game.clone()];
     let mut clock_history: Vec<u32> = vec![0];
@@ -823,8 +810,8 @@ mod tests {
     #[test]
     fn test_parse_move_valid() {
         let game = Chess::default();
-        let san = parse_move("e2e4", &game).expect("should parse e2e4");
-        assert!(san.to_move(&game).is_ok());
+        let mov = parse_move("e2e4", &game).expect("should parse e2e4");
+        assert_eq!(San::from_move(&game, mov).to_string(), "e4");
     }
 
     #[test]
@@ -844,6 +831,94 @@ mod tests {
     fn test_parse_move_no_piece_at_source() {
         let game = Chess::default();
         assert!(parse_move("e4e5", &game).is_none());
+    }
+
+    #[test]
+    fn test_parse_move_en_passant_and_promotion() {
+        // En passant position: white pawn e5, black pawn just played d7d5.
+        let ep_fen: Fen = "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 2"
+            .parse()
+            .unwrap();
+        let ep_game: Chess = ep_fen.into_position(shakmaty::CastlingMode::Standard).unwrap();
+        let ep_move = parse_move("e5d6", &ep_game).expect("should parse en passant");
+        assert!(ep_move.is_en_passant());
+        assert!(ep_move.is_capture());
+
+        // Promotion position.
+        let promo_fen: Fen = "4k3/P7/8/8/8/8/8/4K3 w - - 0 1".parse().unwrap();
+        let promo_game: Chess = promo_fen.into_position(shakmaty::CastlingMode::Standard).unwrap();
+        let promo_move = parse_move("a7a8q", &promo_game).expect("should parse promotion");
+        assert_eq!(promo_move.promotion(), Some(Role::Queen));
+    }
+
+    #[test]
+    fn test_repetition_key_four_fields_and_legal_ep() {
+        let fen: Fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 4 3"
+            .parse()
+            .unwrap();
+        let game: Chess = fen.into_position(shakmaty::CastlingMode::Standard).unwrap();
+        assert_eq!(
+            repetition_key(&game),
+            "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -"
+        );
+        // Full FEN keeps en passant and clocks for engine set_position.
+        assert_eq!(
+            board_fen(&game),
+            "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 4 3"
+        );
+    }
+
+    #[test]
+    fn test_ordered_files_flip() {
+        assert_eq!(ordered_files(false)[0], File::A);
+        assert_eq!(ordered_files(false)[7], File::H);
+        assert_eq!(ordered_files(true)[0], File::H);
+        assert_eq!(ordered_files(true)[7], File::A);
+    }
+
+    #[test]
+    fn test_move_history_start_even() {
+        assert_eq!(move_history_start(0), 0);
+        assert_eq!(move_history_start(32), 0);
+        assert_eq!(move_history_start(33), 0);
+        assert_eq!(move_history_start(34), 2);
+        assert_eq!(move_history_start(35), 2);
+    }
+
+    #[test]
+    fn test_format_unix_date_exact() {
+        assert_eq!(format_unix_date(0), "1970.01.01");
+        assert_eq!(format_unix_date(10957), "2000.01.01");
+        assert_eq!(format_unix_date(11016), "2000.02.29");
+        assert_eq!(format_unix_date(19782), "2024.02.29");
+        assert_eq!(format_unix_date(20088), "2024.12.31");
+        assert_eq!(format_unix_date(20089), "2025.01.01");
+    }
+
+    #[test]
+    fn test_apply_move_en_passant_resets_clock() {
+        let ep_fen: Fen = "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 5 4"
+            .parse()
+            .unwrap();
+        let mut game: Chess = ep_fen.into_position(shakmaty::CastlingMode::Standard).unwrap();
+        let mov = parse_move("e5d6", &game).unwrap();
+        let mut halfmove_clock = 5u32;
+        let mut moves = vec![];
+        let mut positions = vec![];
+        let mut game_states = vec![];
+        let mut clock_history = vec![];
+        apply_move(
+            &mut game,
+            &mov,
+            &mut halfmove_clock,
+            &mut moves,
+            &mut positions,
+            &mut game_states,
+            &mut clock_history,
+        )
+        .unwrap();
+        assert_eq!(halfmove_clock, 0);
+        assert_eq!(positions[0].split_whitespace().count(), 4);
     }
 
     #[test]
@@ -884,22 +959,24 @@ mod tests {
 
     #[test]
     fn test_parse_move_castling_detection() {
-        let game = Chess::default();
-        match parse_move("e1g1", &game).expect("should parse e1g1") {
-            San::Castle(CastlingSide::KingSide) => {}
-            _ => panic!("e1g1 should be king-side castling"),
-        }
-        match parse_move("e1c1", &game).expect("should parse e1c1") {
-            San::Castle(CastlingSide::QueenSide) => {}
-            _ => panic!("e1c1 should be queen-side castling"),
-        }
-        match parse_move("e8g8", &game).expect("should parse e8g8") {
-            San::Castle(CastlingSide::KingSide) => {}
-            _ => panic!("e8g8 should be king-side castling"),
-        }
-        match parse_move("e8c8", &game).expect("should parse e8c8") {
-            San::Castle(CastlingSide::QueenSide) => {}
-            _ => panic!("e8c8 should be queen-side castling"),
-        }
+        let wk_fen: Fen = "4k3/8/8/8/8/8/8/4K2R w K - 0 1".parse().unwrap();
+        let wk_game: Chess = wk_fen.into_position(shakmaty::CastlingMode::Standard).unwrap();
+        let m = parse_move("e1g1", &wk_game).expect("should parse e1g1");
+        assert!(m.is_castle());
+
+        let wq_fen: Fen = "4k3/8/8/8/8/8/8/R3K3 w Q - 0 1".parse().unwrap();
+        let wq_game: Chess = wq_fen.into_position(shakmaty::CastlingMode::Standard).unwrap();
+        let m = parse_move("e1c1", &wq_game).expect("should parse e1c1");
+        assert!(m.is_castle());
+
+        let bk_fen: Fen = "4k2r/8/8/8/8/8/8/4K3 b k - 0 1".parse().unwrap();
+        let bk_game: Chess = bk_fen.into_position(shakmaty::CastlingMode::Standard).unwrap();
+        let m = parse_move("e8g8", &bk_game).expect("should parse e8g8");
+        assert!(m.is_castle());
+
+        let bq_fen: Fen = "r3k3/8/8/8/8/8/8/4K3 b q - 0 1".parse().unwrap();
+        let bq_game: Chess = bq_fen.into_position(shakmaty::CastlingMode::Standard).unwrap();
+        let m = parse_move("e8c8", &bq_game).expect("should parse e8c8");
+        assert!(m.is_castle());
     }
 }
